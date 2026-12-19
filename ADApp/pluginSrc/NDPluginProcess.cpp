@@ -36,24 +36,25 @@ const size_t processBlockSize = 256;
 typedef void (*LoadBlockFn)(const void *pIn, size_t offset, double *pOut, size_t n);
 typedef void (*StoreBlockFn)(const double *pIn, void *pOut, size_t offset, size_t n);
 
-typedef void (*PreFilterBlockFn)(double *v, const double *b, const double *m, size_t n,
+typedef void (*PreFilterBlockFn)(double *v, const void *b, const void *m, size_t n,
                                  double offset, double scale,
                                  double highClipThresh, double highClipValue,
                                  double lowClipThresh, double lowClipValue);
 
-typedef void (*FilterBlockFn)(double *v, double *f, size_t n,
+typedef void (*FilterBlockFn)(double *v, void *f, size_t n,
                               double oOffset, double O1, double O2,
                               double fOffset, double F1, double F2);
 
 typedef LoadBlockFn  (*GetLoadBlockFn)(NDDataType_t dataType);
 typedef StoreBlockFn (*GetStoreBlockFn)(NDDataType_t dataType);
-typedef void (*ProcessKernelFn)(LoadBlockFn load, const void *pIn, StoreBlockFn store, void *pOut, size_t begin, size_t end,
+typedef void (*ProcessKernelFn)(bool float32Storage,
+                   LoadBlockFn load, const void *pIn, StoreBlockFn store, void *pOut, size_t begin, size_t end,
                    bool autoOffsetScale, double *pMinValue, double *pMaxValue,
-                   const double *background, const double *flatFieldMult,
+                   const void *background, const void *flatFieldMult,
                    bool enableOffsetScale, double offset, double scale,
                    bool enableHighClip, double highClipThresh, double highClipValue,
                    bool enableLowClip, double lowClipThresh, double lowClipValue,
-                   double *filter, bool initFilter, bool resetFilter,
+                   void *filter, bool initFilter, bool resetFilter,
                    double rOffset, double rc1, double rc2,
                    double oOffset, double O1, double O2,
                    double fOffset, double F1, double F2);
@@ -112,18 +113,19 @@ const size_t minElementsPerThread = 65536;
 struct ProcessJob {
     LoadBlockFn load; const void *pIn; StoreBlockFn store; void *pOut;
     bool autoOffsetScale;
-    const double *background, *flatFieldMult;
+    bool float32Storage;    /* type of background, flatFieldMult and filter: float or double */
+    const void *background, *flatFieldMult;
     bool enableOffsetScale; double offset, scale;
     bool enableHighClip; double highClipThresh, highClipValue;
     bool enableLowClip; double lowClipThresh, lowClipValue;
-    double *filter; bool initFilter, resetFilter;
+    void *filter; bool initFilter, resetFilter;
     double rOffset, rc1, rc2, oOffset, O1, O2, fOffset, F1, F2;
 };
 
 /** Processes elements [begin, end) of the array described by job. */
 void runJob(const ProcessJob &job, size_t begin, size_t end, double *pMinValue, double *pMaxValue)
 {
-    kernel.process(job.load, job.pIn, job.store, job.pOut, begin, end,
+    kernel.process(job.float32Storage, job.load, job.pIn, job.store, job.pOut, begin, end,
                    job.autoOffsetScale, pMinValue, pMaxValue,
                    job.background, job.flatFieldMult,
                    job.enableOffsetScale, job.offset, job.scale,
@@ -276,8 +278,11 @@ void NDPluginProcess::processCallbacks(NDArray *pArray)
     LoadBlockFn  load = NULL;
     StoreBlockFn store = NULL;
     void    *pOut = NULL;
-    const double *background = NULL, *flatFieldMult = NULL;
-    double  *filter = NULL;
+    const void *background = NULL, *flatFieldMult = NULL;
+    void    *filter = NULL;
+    int     storagePrecision;
+    bool    float32Storage;
+    NDDataType_t storageType;
     double  O1 = 0, O2 = 0, F1 = 0, F2 = 0;
     int     numThreads;
     ProcessJob job;
@@ -305,6 +310,9 @@ void NDPluginProcess::processCallbacks(NDArray *pArray)
     getIntegerParam(NDPluginProcessAutoResetFilter,     &autoResetFilter);
     getIntegerParam(NDPluginProcessFilterCallbacks,     &filterCallbacks);
     getIntegerParam(NDPluginProcessNumThreads,          &numThreads);
+    getIntegerParam(NDPluginProcessStoragePrecision,    &storagePrecision);
+    float32Storage = (storagePrecision != 0);
+    storageType = float32Storage ? NDFloat32 : NDFloat64;
     /* The worker threads are created the first time more than one thread is asked for */
     if ((numThreads > 1) && !this->pThreadPool) {
         this->pThreadPool = new NDPluginProcessThreadPool(this->portName, 0, 0);
@@ -360,19 +368,41 @@ void NDPluginProcess::processCallbacks(NDArray *pArray)
 
     /* Hold references so writeInt32() can replace these arrays while we process without the lock */
     if (validBackground && enableBackground) {
-        pBackgroundLocal = this->pBackground;
-        pBackgroundLocal->reserve();
+        if (float32Storage) {
+            /* Use a Float32 copy of the background, made the first time it is needed */
+            if (!this->pBackgroundFloat32) {
+                this->pNDArrayPool->convert(this->pBackground, &this->pBackgroundFloat32, NDFloat32);
+            }
+            pBackgroundLocal = this->pBackgroundFloat32;
+        } else {
+            pBackgroundLocal = this->pBackground;
+        }
+        if (pBackgroundLocal) {
+            pBackgroundLocal->reserve();
+        } else {
+            asynPrint(this->pasynUserSelf, ASYN_TRACE_ERROR,
+                "%s:%s cannot allocate Float32 background array; background not subtracted.\n",
+                driverName, functionName);
+        }
     }
     if (validFlatField && enableFlatField) {
         /* Cache scaleFlatField/flatField so the per-pixel work is a multiply instead of a divide */
-        if (!this->pFlatFieldMult || (this->flatFieldMultScale != scaleFlatField)) {
+        if (!this->pFlatFieldMult || (this->flatFieldMultScale != scaleFlatField) ||
+            (this->pFlatFieldMult->dataType != storageType)) {
             if (this->pFlatFieldMult) this->pFlatFieldMult->release();
-            this->pFlatFieldMult = this->pNDArrayPool->alloc(1, &nElements, NDFloat64, 0, NULL);
+            this->pFlatFieldMult = this->pNDArrayPool->alloc(1, &nElements, storageType, 0, NULL);
             if (this->pFlatFieldMult) {
                 const double *flatField = (const double *)this->pFlatField->pData;
-                double *mult = (double *)this->pFlatFieldMult->pData;
-                for (i=0; i<nElements; i++) {
-                    mult[i] = (flatField[i] != 0.) ? scaleFlatField / flatField[i] : 1.0;
+                if (float32Storage) {
+                    float *mult = (float *)this->pFlatFieldMult->pData;
+                    for (i=0; i<nElements; i++) {
+                        mult[i] = (float)((flatField[i] != 0.) ? scaleFlatField / flatField[i] : 1.0);
+                    }
+                } else {
+                    double *mult = (double *)this->pFlatFieldMult->pData;
+                    for (i=0; i<nElements; i++) {
+                        mult[i] = (flatField[i] != 0.) ? scaleFlatField / flatField[i] : 1.0;
+                    }
                 }
                 this->flatFieldMultScale = scaleFlatField;
             } else {
@@ -417,8 +447,8 @@ void NDPluginProcess::processCallbacks(NDArray *pArray)
     }
 
     // Get pointers to the background and flat field data if available
-    if (pBackgroundLocal)    background    = (const double *)pBackgroundLocal->pData;
-    if (pFlatFieldMultLocal) flatFieldMult = (const double *)pFlatFieldMultLocal->pData;
+    if (pBackgroundLocal)    background    = pBackgroundLocal->pData;
+    if (pFlatFieldMultLocal) flatFieldMult = pFlatFieldMultLocal->pData;
 
     for (i=0; i<(size_t)pArray->ndims; i++) dimSizes[i] = pArray->dims[i].size;
 
@@ -427,14 +457,15 @@ void NDPluginProcess::processCallbacks(NDArray *pArray)
         if (this->pFilter) {
             NDArrayInfo filterInfo;
             this->pFilter->getInfo(&filterInfo);
-            if (nElements != filterInfo.nElements) {
+            /* A filter of another size or storage type cannot be used; start a new one */
+            if ((nElements != filterInfo.nElements) || (this->pFilter->dataType != storageType)) {
                 this->pFilter->release();
                 this->pFilter = NULL;
             }
         }
         if (!this->pFilter) {
             /* There is not a current filter array; it is seeded with the processed data */
-            this->pFilter = this->pNDArrayPool->alloc(pArray->ndims, dimSizes, NDFloat64, 0, NULL);
+            this->pFilter = this->pNDArrayPool->alloc(pArray->ndims, dimSizes, storageType, 0, NULL);
             if (NULL == this->pFilter) {
                 asynPrint(this->pasynUserSelf, ASYN_TRACE_ERROR,
                     "%s:%s Processing aborted; cannot allocate an NDArray to store the filter.\n",
@@ -448,7 +479,7 @@ void NDPluginProcess::processCallbacks(NDArray *pArray)
           resetFilter = 1;
         if (resetFilter) this->numFiltered = 0;
         if (this->numFiltered < numFilter) this->numFiltered++;
-        filter = (double *)this->pFilter->pData;
+        filter = this->pFilter->pData;
         O1 = oScale * (oc1 + oc2/this->numFiltered);
         O2 = oScale * (oc3 + oc4/this->numFiltered);
         F1 = fScale * (fc1 + fc2/this->numFiltered);
@@ -476,6 +507,7 @@ void NDPluginProcess::processCallbacks(NDArray *pArray)
     job.load = load;                    job.pIn = pArray->pData;
     job.store = store;                  job.pOut = pOut;
     job.autoOffsetScale = (autoOffsetScale != 0);
+    job.float32Storage = float32Storage;
     job.background = background;        job.flatFieldMult = flatFieldMult;
     job.enableOffsetScale = (enableOffsetScale != 0);
     job.offset = offset;                job.scale = scale;
@@ -558,6 +590,8 @@ asynStatus NDPluginProcess::writeInt32(asynUser *pasynUser, epicsInt32 value)
         setIntegerParam(NDPluginProcessSaveBackground, 0);
         if (this->pBackground) this->pBackground->release();
         this->pBackground = NULL;
+        if (this->pBackgroundFloat32) this->pBackgroundFloat32->release();
+        this->pBackgroundFloat32 = NULL;
         setIntegerParam(NDPluginProcessValidBackground, 0);
         if (this->pArrays[0]) {
             /* Make a copy of the current array, converted to double type */
@@ -691,6 +725,7 @@ NDPluginProcess::NDPluginProcess(const char *portName, int queueSize, int blocki
     /* Output data type */
     createParam(NDPluginProcessDataTypeString,          asynParamInt32,     &NDPluginProcessDataType);
     createParam(NDPluginProcessNumThreadsString,        asynParamInt32,     &NDPluginProcessNumThreads);
+    createParam(NDPluginProcessStoragePrecisionString,  asynParamInt32,     &NDPluginProcessStoragePrecision);
 
     this->pBackground = NULL;
     this->pFlatField  = NULL;
@@ -698,7 +733,9 @@ NDPluginProcess::NDPluginProcess(const char *portName, int queueSize, int blocki
     this->flatFieldMultScale = 0.;
     this->pFilter     = NULL;
     this->pThreadPool = NULL;
+    this->pBackgroundFloat32 = NULL;
     setIntegerParam(NDPluginProcessNumThreads, 1);
+    setIntegerParam(NDPluginProcessStoragePrecision, 0);
     setIntegerParam(NDPluginProcessValidBackground, 0);
     setIntegerParam(NDPluginProcessValidFlatField, 0);
     setIntegerParam(NDPluginProcessAutoOffsetScale, 0);

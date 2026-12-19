@@ -988,3 +988,29 @@ record(longin, "$(P)$(R)NumProcessThreads_RBV")
     field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))PROCESS_NUM_THREADS")
     field(SCAN, "I/O Intr")
 }
+
+###################################################################
+#  Precision the background, flat field and filter are stored in. #
+#  Float32 halves the memory the plugin reads and writes for each #
+#  array; the arithmetic is done in Float64 in both cases.        #
+#  Changing it restarts the filter.                               #
+###################################################################
+record(bo, "$(P)$(R)StoragePrecision")
+{
+    field(PINI, "YES")
+    field(DTYP, "asynInt32")
+    field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))PROCESS_STORAGE_PRECISION")
+    field(ZNAM, "Float64")
+    field(ONAM, "Float32")
+    field(VAL,  "0")
+    info(autosaveFields, "VAL")
+}
+
+record(bi, "$(P)$(R)StoragePrecision_RBV")
+{
+    field(DTYP, "asynInt32")
+    field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))PROCESS_STORAGE_PRECISION")
+    field(ZNAM, "Float64")
+    field(ONAM, "Float32")
+    field(SCAN, "I/O Intr")
+}

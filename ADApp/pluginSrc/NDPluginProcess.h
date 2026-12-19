@@ -56,6 +56,9 @@ class NDPluginProcessThreadPool;
 /* Output data type */
 #define NDPluginProcessDataTypeString           "PROCESS_DATA_TYPE" /* (asynInt32,   r/w) Output type.  -1 means automatic. */
 
+/* Storage of the background, flat field and filter arrays */
+#define NDPluginProcessStoragePrecisionString "PROCESS_STORAGE_PRECISION" /* (asynInt32, r/w) 0=Float64, 1=Float32 */
+
 /* Threads used to process one array */
 #define NDPluginProcessNumThreadsString       "PROCESS_NUM_THREADS" /* (asynInt32, r/w) Number of threads that share the processing of each array */
 
@@ -133,6 +136,9 @@ protected:
     /* Threads used to process one array */
     int NDPluginProcessNumThreads;
 
+    /* Storage of the background, flat field and filter arrays */
+    int NDPluginProcessStoragePrecision;
+
 private:
     NDArray *pBackground;
     size_t  nBackgroundElements;
@@ -144,6 +150,9 @@ private:
      * or ScaleFlatField changes (flatFieldMultScale is the scale it was built with). */
     NDArray *pFlatFieldMult;
     double  flatFieldMultScale;
+
+    /* Copy of pBackground as Float32, only made when StoragePrecision is Float32 */
+    NDArray *pBackgroundFloat32;
 
     NDArray *pFilter;
     int  numFiltered;
