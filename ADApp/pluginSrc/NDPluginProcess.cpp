@@ -88,6 +88,85 @@ StoreBlockFn getStoreBlockFn(NDDataType_t dataType) {
 }
 
 /**
+ * Background subtraction, flat field, offset/scale and high/low clipping for one block, in a
+ * single loop. Which operations are present is a template argument, so each instantiation is a
+ * branch-free loop that the compiler can vectorize, and the block is traversed once rather than
+ * once per operation. The arithmetic and its order are the same as doing the operations one
+ * after the other.
+ */
+template <bool BG, bool FF, bool OS, bool HC, bool LC>
+void preFilterBlock(double *v, const double *b, const double *m, size_t n,
+                    double offset, double scale,
+                    double highClipThresh, double highClipValue,
+                    double lowClipThresh, double lowClipValue)
+{
+    for (size_t i=0; i<n; i++) {
+        double x = v[i];
+        if (BG) x -= b[i];
+        if (FF) x *= m[i];
+        if (OS) x = (x + offset)*scale;
+        if (HC) x = (x > highClipThresh) ? highClipValue : x;
+        if (LC) x = (x < lowClipThresh)  ? lowClipValue  : x;
+        v[i] = x;
+    }
+}
+
+typedef void (*PreFilterBlockFn)(double *v, const double *b, const double *m, size_t n,
+                                 double offset, double scale,
+                                 double highClipThresh, double highClipValue,
+                                 double lowClipThresh, double lowClipValue);
+
+#define PRE_FILTER_2(a,b,c,d) preFilterBlock<a,b,c,d,false>, preFilterBlock<a,b,c,d,true>
+#define PRE_FILTER_4(a,b,c)   PRE_FILTER_2(a,b,c,false), PRE_FILTER_2(a,b,c,true)
+#define PRE_FILTER_8(a,b)     PRE_FILTER_4(a,b,false),   PRE_FILTER_4(a,b,true)
+const PreFilterBlockFn preFilterBlockFns[32] = {
+    PRE_FILTER_8(false,false), PRE_FILTER_8(false,true), PRE_FILTER_8(true,false), PRE_FILTER_8(true,true)
+};
+
+/** Returns the preFilterBlock instantiation for the enabled operations, NULL if there are none. */
+PreFilterBlockFn getPreFilterBlockFn(bool bg, bool ff, bool os, bool hc, bool lc) {
+    int index = (bg ? 16 : 0) + (ff ? 8 : 0) + (os ? 4 : 0) + (hc ? 2 : 0) + (lc ? 1 : 0);
+    return index ? preFilterBlockFns[index] : NULL;
+}
+
+/**
+ * Recursive filter for one block. The tests for zero coefficients of the original code are
+ * template arguments, so the loop body has no control flow and can be vectorized; a term with a
+ * zero coefficient is skipped exactly as before.
+ */
+template <bool HAVE_O1, bool HAVE_O2, bool HAVE_F1, bool HAVE_F2>
+void filterBlock(double *v, double *f, size_t n,
+                 double oOffset, double O1, double O2,
+                 double fOffset, double F1, double F2)
+{
+    for (size_t i=0; i<n; i++) {
+        double newData = oOffset;
+        if (HAVE_O1) newData += O1 * f[i];
+        if (HAVE_O2) newData += O2 * v[i];
+        double newFilter = fOffset;
+        if (HAVE_F1) newFilter += F1 * f[i];
+        if (HAVE_F2) newFilter += F2 * v[i];
+        v[i] = newData;
+        f[i] = newFilter;
+    }
+}
+
+typedef void (*FilterBlockFn)(double *v, double *f, size_t n,
+                              double oOffset, double O1, double O2,
+                              double fOffset, double F1, double F2);
+
+#define FILTER_2(a,b,c) filterBlock<a,b,c,false>, filterBlock<a,b,c,true>
+#define FILTER_4(a,b)   FILTER_2(a,b,false),      FILTER_2(a,b,true)
+const FilterBlockFn filterBlockFns[16] = {
+    FILTER_4(false,false), FILTER_4(false,true), FILTER_4(true,false), FILTER_4(true,true)
+};
+
+/** Returns the filterBlock instantiation for the non-zero coefficients. */
+FilterBlockFn getFilterBlockFn(double O1, double O2, double F1, double F2) {
+    return filterBlockFns[(O1 ? 8 : 0) + (O2 ? 4 : 0) + (F1 ? 2 : 0) + (F2 ? 1 : 0)];
+}
+
+/**
  * Applies all enabled operations in a single pass over the data
  * 
  * \param[in] load Function pointer to the appropriate loadBlock function for the input data type.
@@ -135,6 +214,9 @@ void processKernel(LoadBlockFn load, const void *pIn, StoreBlockFn store, void *
 {
     double v[processBlockSize];
     double minValue = 0, maxValue = 1;
+    PreFilterBlockFn preFilter = getPreFilterBlockFn(background != NULL, flatFieldMult != NULL,
+                                                     enableOffsetScale, enableHighClip, enableLowClip);
+    FilterBlockFn filterFn = getFilterBlockFn(O1, O2, F1, F2);
 
     // Process the input array in blocks of size processBlockSize
     for (size_t start=0; start<nElements; start+=processBlockSize) {
@@ -153,27 +235,11 @@ void processKernel(LoadBlockFn load, const void *pIn, StoreBlockFn store, void *
                 maxValue = (v[i] > maxValue) ? v[i] : maxValue;
             }
         }
-        // Subtract background if provided
-        if (background) {
-            const double *b = background + start;
-            for (i=0; i<n; i++) v[i] -= b[i];
-        }
-        // Multiply by flat field if provided
-        if (flatFieldMult) {
-            const double *m = flatFieldMult + start;
-            for (i=0; i<n; i++) v[i] *= m[i];
-        }
-        // Apply offset and scale if enabled
-        if (enableOffsetScale) {
-            for (i=0; i<n; i++) v[i] = (v[i] + offset)*scale;
-        }
-        // Apply high clipping if enabled
-        if (enableHighClip) {
-            for (i=0; i<n; i++) v[i] = (v[i] > highClipThresh) ? highClipValue : v[i];
-        }
-        // Apply low clipping if enabled
-        if (enableLowClip) {
-            for (i=0; i<n; i++) v[i] = (v[i] < lowClipThresh) ? lowClipValue : v[i];
+        // Background, flat field, offset/scale and clipping, in one loop over the block
+        if (preFilter) {
+            preFilter(v, background ? background + start : NULL,
+                      flatFieldMult ? flatFieldMult + start : NULL, n,
+                      offset, scale, highClipThresh, highClipValue, lowClipThresh, lowClipValue);
         }
         // Apply filter if provided
         if (filter) {
@@ -189,16 +255,7 @@ void processKernel(LoadBlockFn load, const void *pIn, StoreBlockFn store, void *
                     f[i] = newFilter;
                 }
             }
-            for (i=0; i<n; i++) {
-                double newData = oOffset;
-                if (O1) newData += O1 * f[i];
-                if (O2) newData += O2 * v[i];
-                double newFilter = fOffset;
-                if (F1) newFilter += F1 * f[i];
-                if (F2) newFilter += F2 * v[i];
-                v[i] = newData;
-                f[i] = newFilter;
-            }
+            filterFn(v, f, n, oOffset, O1, O2, fOffset, F1, F2);
         }
         // Store the processed block if a store function is provided
         if (store) store(v, pOut, start, n);
@@ -446,7 +503,7 @@ void NDPluginProcess::processCallbacks(NDArray *pArray)
                   fOffset, F1, F2);
 
     // If auto offset and scale is enabled, update the scale and offset based on the processed data
-    if (autoOffsetScale && (NULL != pArrayOut)) {
+    if (autoOffsetScale && (NULL != pArrayOut) && (maxValue > minValue)) {
         pArrayOut->getInfo(&arrayInfo);
         double maxScale = pow(2., arrayInfo.bytesPerElement*8) - 1;
         scale = maxScale /(maxValue-minValue);
