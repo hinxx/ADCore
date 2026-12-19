@@ -1014,3 +1014,14 @@ record(bi, "$(P)$(R)StoragePrecision_RBV")
     field(ONAM, "Float32")
     field(SCAN, "I/O Intr")
 }
+
+###################################################################
+#  Instruction set of the processing code the plugin selected for #
+#  the CPU it runs on: baseline, AVX2 or AVX-512.                 #
+###################################################################
+record(stringin, "$(P)$(R)Kernel_RBV")
+{
+    field(DTYP, "asynOctetRead")
+    field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))PROCESS_KERNEL")
+    field(SCAN, "I/O Intr")
+}

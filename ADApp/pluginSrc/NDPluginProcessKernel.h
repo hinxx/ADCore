@@ -12,6 +12,12 @@
  * Every function that contains a loop over pixels must carry ND_PROCESS_KERNEL_ATTR.
  */
 
+/* clang: do not merge a multiplication and an addition into a fused multiply-add, so that every
+ * copy rounds the same way. gcc does not know this pragma; see ND_PROCESS_KERNEL_ATTR. */
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 /**
  * Loads a block of data from the input array starting at the given offset.
  */
@@ -30,6 +36,37 @@ ND_PROCESS_KERNEL_ATTR void storeBlock(const double *pIn, void *pOut, size_t off
 {
     epicsType *pData = (epicsType *)pOut + offset;
     for (size_t i=0; i<n; i++) pData[i] = (epicsType)pIn[i];
+}
+
+/**
+ * Stores a block of data as unsigned 32-bit integers.
+ * The conversion goes through a signed 64-bit integer, so that a value that does not fit, such as
+ * a negative one, wraps around in the same way whatever instructions the compiler uses. A plain
+ * conversion from double to unsigned is undefined for such values, and wraps around with some
+ * instruction sets and saturates with others.
+ */
+template <>
+ND_PROCESS_KERNEL_ATTR void storeBlock<epicsUInt32>(const double *pIn, void *pOut, size_t offset, size_t n)
+{
+    epicsUInt32 *pData = (epicsUInt32 *)pOut + offset;
+    for (size_t i=0; i<n; i++) pData[i] = (epicsUInt32)(epicsInt64)pIn[i];
+}
+
+/**
+ * Stores a block of data as unsigned 64-bit integers; see the unsigned 32-bit version.
+ * Values of 2^63 and above are converted after subtracting 2^63, values below it, including
+ * negative ones, through a signed 64-bit integer.
+ */
+template <>
+ND_PROCESS_KERNEL_ATTR void storeBlock<epicsUInt64>(const double *pIn, void *pOut, size_t offset, size_t n)
+{
+    epicsUInt64 *pData = (epicsUInt64 *)pOut + offset;
+    const double two63 = 9223372036854775808.0;
+    for (size_t i=0; i<n; i++) {
+        double x = pIn[i];
+        pData[i] = (x >= two63) ? ((epicsUInt64)(epicsInt64)(x - two63) + ((epicsUInt64)1 << 63))
+                                : (epicsUInt64)(epicsInt64)x;
+    }
 }
 
 /**

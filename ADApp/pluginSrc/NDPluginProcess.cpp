@@ -66,16 +66,38 @@ namespace kernelBaseline {
 #undef ND_PROCESS_KERNEL_ATTR
 }
 
-/* A second copy built for AVX2, used when the CPU the IOC runs on supports it. Only done for
- * gcc and clang on x86, and only if AVX2 is not already enabled for the whole file.
- * AVX2 does not include FMA, so the results are identical to those of the baseline copy. */
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__)) && !defined(__AVX2__)
+/* More copies built for AVX2 and for AVX-512, used when the CPU the IOC runs on supports them.
+ * Only done for gcc and clang on x86, and only if the instruction set is not already enabled for
+ * the whole file.
+ *
+ * All copies must give the same results as the baseline copy. AVX2 does not include fused
+ * multiply-add, but AVX-512 does, and the compiler would use it to merge a multiplication and an
+ * addition into one operation with a single rounding. That is turned off for the AVX-512 copy:
+ * with the optimize attribute for gcc, and with the FP_CONTRACT pragma in the kernel file for
+ * clang. */
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#if !defined(__AVX2__)
 #define ND_PROCESS_HAVE_AVX2_KERNEL 1
 namespace kernelAVX2 {
 #define ND_PROCESS_KERNEL_ATTR __attribute__((target("avx2")))
 #include "NDPluginProcessKernel.h"
 #undef ND_PROCESS_KERNEL_ATTR
 }
+#endif
+#if !defined(__AVX512F__)
+#define ND_PROCESS_HAVE_AVX512_KERNEL 1
+namespace kernelAVX512 {
+#define ND_PROCESS_AVX512_TARGET "avx512f,avx512dq,avx512bw,avx512vl,prefer-vector-width=512"
+#if defined(__clang__)
+#define ND_PROCESS_KERNEL_ATTR __attribute__((target(ND_PROCESS_AVX512_TARGET)))
+#else
+#define ND_PROCESS_KERNEL_ATTR __attribute__((target(ND_PROCESS_AVX512_TARGET), optimize("fp-contract=off")))
+#endif
+#include "NDPluginProcessKernel.h"
+#undef ND_PROCESS_KERNEL_ATTR
+#undef ND_PROCESS_AVX512_TARGET
+}
+#endif
 #endif
 
 /** The copy of the processing code selected for this CPU */
@@ -87,17 +109,31 @@ struct ProcessKernel {
 };
 
 /** Selects the processing code for the CPU we are running on.
-  * Setting the environment variable NDPLUGINPROCESS_KERNEL to "baseline" forces the baseline copy. */
+  * The environment variable NDPLUGINPROCESS_KERNEL can limit the choice: "baseline" forces the
+  * baseline copy, "avx2" does not use AVX-512. */
 ProcessKernel selectProcessKernel() {
     ProcessKernel k = {"baseline", kernelBaseline::getLoadBlockFn, kernelBaseline::getStoreBlockFn,
                        kernelBaseline::processKernel};
-#ifdef ND_PROCESS_HAVE_AVX2_KERNEL
-    __builtin_cpu_init();
+#if defined(ND_PROCESS_HAVE_AVX2_KERNEL) || defined(ND_PROCESS_HAVE_AVX512_KERNEL)
     const char *force = getenv("NDPLUGINPROCESS_KERNEL");
-    if (!(force && (strcmp(force, "baseline") == 0)) && __builtin_cpu_supports("avx2")) {
+    if (!force) force = "";
+    if (strcmp(force, "baseline") == 0) return k;
+    __builtin_cpu_init();
+#endif
+#ifdef ND_PROCESS_HAVE_AVX2_KERNEL
+    if (__builtin_cpu_supports("avx2")) {
         ProcessKernel avx2 = {"AVX2", kernelAVX2::getLoadBlockFn, kernelAVX2::getStoreBlockFn,
                               kernelAVX2::processKernel};
         k = avx2;
+    }
+#endif
+#ifdef ND_PROCESS_HAVE_AVX512_KERNEL
+    if ((strcmp(force, "avx2") != 0) &&
+        __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") &&
+        __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl")) {
+        ProcessKernel avx512 = {"AVX-512", kernelAVX512::getLoadBlockFn, kernelAVX512::getStoreBlockFn,
+                                kernelAVX512::processKernel};
+        k = avx512;
     }
 #endif
     return k;
@@ -726,6 +762,7 @@ NDPluginProcess::NDPluginProcess(const char *portName, int queueSize, int blocki
     createParam(NDPluginProcessDataTypeString,          asynParamInt32,     &NDPluginProcessDataType);
     createParam(NDPluginProcessNumThreadsString,        asynParamInt32,     &NDPluginProcessNumThreads);
     createParam(NDPluginProcessStoragePrecisionString,  asynParamInt32,     &NDPluginProcessStoragePrecision);
+    createParam(NDPluginProcessKernelString,            asynParamOctet,     &NDPluginProcessKernel);
 
     this->pBackground = NULL;
     this->pFlatField  = NULL;
@@ -736,6 +773,7 @@ NDPluginProcess::NDPluginProcess(const char *portName, int queueSize, int blocki
     this->pBackgroundFloat32 = NULL;
     setIntegerParam(NDPluginProcessNumThreads, 1);
     setIntegerParam(NDPluginProcessStoragePrecision, 0);
+    setStringParam(NDPluginProcessKernel, kernel.name);
     setIntegerParam(NDPluginProcessValidBackground, 0);
     setIntegerParam(NDPluginProcessValidFlatField, 0);
     setIntegerParam(NDPluginProcessAutoOffsetScale, 0);

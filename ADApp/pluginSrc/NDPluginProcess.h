@@ -59,6 +59,9 @@ class NDPluginProcessThreadPool;
 /* Storage of the background, flat field and filter arrays */
 #define NDPluginProcessStoragePrecisionString "PROCESS_STORAGE_PRECISION" /* (asynInt32, r/w) 0=Float64, 1=Float32 */
 
+/* Processing code selected for the CPU */
+#define NDPluginProcessKernelString          "PROCESS_KERNEL"      /* (asynOctet, r/o) Instruction set of the processing code in use: baseline, AVX2 or AVX-512 */
+
 /* Threads used to process one array */
 #define NDPluginProcessNumThreadsString       "PROCESS_NUM_THREADS" /* (asynInt32, r/w) Number of threads that share the processing of each array */
 
@@ -138,6 +141,9 @@ protected:
 
     /* Storage of the background, flat field and filter arrays */
     int NDPluginProcessStoragePrecision;
+
+    /* Processing code selected for the CPU */
+    int NDPluginProcessKernel;
 
 private:
     NDArray *pBackground;
