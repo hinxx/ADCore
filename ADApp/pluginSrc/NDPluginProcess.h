@@ -3,6 +3,8 @@
 
 #include "NDPluginDriver.h"
 
+class NDPluginProcessThreadPool;
+
 /* Background array subtraction */
 #define NDPluginProcessSaveBackgroundString     "SAVE_BACKGROUND"   /* (asynInt32,   r/w) Save the current frame as background */
 #define NDPluginProcessEnableBackgroundString   "ENABLE_BACKGROUND" /* (asynInt32,   r/w) Enable background subtraction? */
@@ -54,6 +56,9 @@
 /* Output data type */
 #define NDPluginProcessDataTypeString           "PROCESS_DATA_TYPE" /* (asynInt32,   r/w) Output type.  -1 means automatic. */
 
+/* Threads used to process one array */
+#define NDPluginProcessNumThreadsString       "PROCESS_NUM_THREADS" /* (asynInt32, r/w) Number of threads that share the processing of each array */
+
 
 /** Does image processing operations.  These include
   * Background subtraction
@@ -70,6 +75,7 @@ public:
     /* These methods override the virtual methods in the base class */
     void processCallbacks(NDArray *pArray);
     asynStatus writeInt32(asynUser *pasynUser, epicsInt32 value);
+    virtual ~NDPluginProcess();
 
 protected:
     /* Background array subtraction */
@@ -124,6 +130,9 @@ protected:
     /* Output data type */
     int NDPluginProcessDataType;
 
+    /* Threads used to process one array */
+    int NDPluginProcessNumThreads;
+
 private:
     NDArray *pBackground;
     size_t  nBackgroundElements;
@@ -138,6 +147,9 @@ private:
 
     NDArray *pFilter;
     int  numFiltered;
+
+    /* Worker threads that share the processing of one array; NULL until more than 1 thread is used */
+    NDPluginProcessThreadPool *pThreadPool;
 };
 
 #endif

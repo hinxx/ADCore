@@ -11,7 +11,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <vector>
+
 #include <iocsh.h>
+#include <epicsThread.h>
+#include <epicsEvent.h>
+#include <epicsMutex.h>
+#include <epicsGuard.h>
+#include <epicsStdio.h>
 
 #include "NDPluginProcess.h"
 
@@ -40,7 +47,7 @@ typedef void (*FilterBlockFn)(double *v, double *f, size_t n,
 
 typedef LoadBlockFn  (*GetLoadBlockFn)(NDDataType_t dataType);
 typedef StoreBlockFn (*GetStoreBlockFn)(NDDataType_t dataType);
-typedef void (*ProcessKernelFn)(LoadBlockFn load, const void *pIn, StoreBlockFn store, void *pOut, size_t nElements,
+typedef void (*ProcessKernelFn)(LoadBlockFn load, const void *pIn, StoreBlockFn store, void *pOut, size_t begin, size_t end,
                    bool autoOffsetScale, double *pMinValue, double *pMaxValue,
                    const double *background, const double *flatFieldMult,
                    bool enableOffsetScale, double offset, double scale,
@@ -97,6 +104,140 @@ ProcessKernel selectProcessKernel() {
 
 const ProcessKernel kernel = selectProcessKernel();
 
+// An array is only shared between threads if each thread gets at least this many elements
+const size_t minElementsPerThread = 65536;
+
+/** Everything the processing code needs to know about one array. One job is shared, read-only,
+  * by all the threads that process the array. */
+struct ProcessJob {
+    LoadBlockFn load; const void *pIn; StoreBlockFn store; void *pOut;
+    bool autoOffsetScale;
+    const double *background, *flatFieldMult;
+    bool enableOffsetScale; double offset, scale;
+    bool enableHighClip; double highClipThresh, highClipValue;
+    bool enableLowClip; double lowClipThresh, lowClipValue;
+    double *filter; bool initFilter, resetFilter;
+    double rOffset, rc1, rc2, oOffset, O1, O2, fOffset, F1, F2;
+};
+
+/** Processes elements [begin, end) of the array described by job. */
+void runJob(const ProcessJob &job, size_t begin, size_t end, double *pMinValue, double *pMaxValue)
+{
+    kernel.process(job.load, job.pIn, job.store, job.pOut, begin, end,
+                   job.autoOffsetScale, pMinValue, pMaxValue,
+                   job.background, job.flatFieldMult,
+                   job.enableOffsetScale, job.offset, job.scale,
+                   job.enableHighClip, job.highClipThresh, job.highClipValue,
+                   job.enableLowClip, job.lowClipThresh, job.lowClipValue,
+                   job.filter, job.initFilter, job.resetFilter,
+                   job.rOffset, job.rc1, job.rc2,
+                   job.oOffset, job.O1, job.O2,
+                   job.fOffset, job.F1, job.F2);
+}
+
+} // namespace
+
+/** Worker threads that share the processing of one array.
+  * The array is cut into contiguous ranges of elements, one per thread; the calling thread
+  * processes the first range itself. Every element is computed exactly as it is with one thread,
+  * because no element depends on another. Workers are created when first needed and then kept. */
+class NDPluginProcessThreadPool {
+public:
+    NDPluginProcessThreadPool(const char *portName, int priority, int stackSize)
+        : portName_(portName), priority_(priority), stackSize_(stackSize), pJob_(NULL) {}
+
+    ~NDPluginProcessThreadPool() {
+        for (size_t i=0; i<workers_.size(); i++) {
+            workers_[i]->exit = true;
+            workers_[i]->start.signal();
+            workers_[i]->done.wait();
+            delete workers_[i];
+        }
+    }
+
+    /** Processes all nElements of the array described by job, using up to numThreads threads. */
+    void run(const ProcessJob &job, size_t nElements, int numThreads, double *pMinValue, double *pMaxValue) {
+        size_t threads = (numThreads > 1) ? (size_t)numThreads : 1;
+        if (threads > nElements/minElementsPerThread) threads = nElements/minElementsPerThread;
+        if (threads <= 1) {
+            runJob(job, 0, nElements, pMinValue, pMaxValue);
+            return;
+        }
+        /* Only one array at a time can use the workers */
+        epicsGuard<epicsMutex> guard(mutex_);
+        while (workers_.size() < threads-1) {
+            if (!addWorker()) break;
+        }
+        threads = workers_.size() + 1;
+        /* Ranges are a whole number of blocks, so that blocks are the same as with one thread */
+        size_t perThread = ((nElements + threads - 1)/threads + processBlockSize - 1)/processBlockSize*processBlockSize;
+        size_t used = 0;
+        pJob_ = &job;
+        for (size_t i=1; i<threads; i++) {
+            size_t begin = i*perThread;
+            if (begin >= nElements) break;
+            Worker *w = workers_[i-1];
+            w->begin = begin;
+            w->end = (begin + perThread < nElements) ? begin + perThread : nElements;
+            w->start.signal();
+            used++;
+        }
+        runJob(job, 0, (perThread < nElements) ? perThread : nElements, pMinValue, pMaxValue);
+        for (size_t i=0; i<used; i++) {
+            Worker *w = workers_[i];
+            w->done.wait();
+            if (w->minValue < *pMinValue) *pMinValue = w->minValue;
+            if (w->maxValue > *pMaxValue) *pMaxValue = w->maxValue;
+        }
+        pJob_ = NULL;
+    }
+
+private:
+    struct Worker {
+        NDPluginProcessThreadPool *pool;
+        epicsEvent start, done;
+        size_t begin, end;
+        double minValue, maxValue;
+        bool exit;
+    };
+
+    bool addWorker() {
+        char name[80];
+        Worker *w = new Worker;
+        w->pool = this; w->begin = 0; w->end = 0; w->minValue = 0; w->maxValue = 1; w->exit = false;
+        epicsSnprintf(name, sizeof(name), "%s_Proc%d", portName_, (int)workers_.size()+1);
+        epicsThreadId id = epicsThreadCreate(name,
+            priority_ ? priority_ : epicsThreadPriorityMedium,
+            stackSize_ ? stackSize_ : epicsThreadGetStackSize(epicsThreadStackMedium),
+            workerC, w);
+        if (!id) {
+            delete w;
+            return false;
+        }
+        workers_.push_back(w);
+        return true;
+    }
+
+    static void workerC(void *arg) {
+        Worker *w = (Worker *)arg;
+        for (;;) {
+            w->start.wait();
+            if (w->exit) break;
+            runJob(*w->pool->pJob_, w->begin, w->end, &w->minValue, &w->maxValue);
+            w->done.signal();
+        }
+        w->done.signal();
+    }
+
+    const char *portName_;
+    int priority_, stackSize_;
+    epicsMutex mutex_;
+    std::vector<Worker *> workers_;
+    const ProcessJob *pJob_;
+};
+
+namespace {
+
 } // namespace
 
 
@@ -138,6 +279,9 @@ void NDPluginProcess::processCallbacks(NDArray *pArray)
     const double *background = NULL, *flatFieldMult = NULL;
     double  *filter = NULL;
     double  O1 = 0, O2 = 0, F1 = 0, F2 = 0;
+    int     numThreads;
+    ProcessJob job;
+    NDPluginProcessThreadPool *pPool = NULL;
 
     NDArray *pArrayOut = NULL;
     static const char* functionName = "processCallbacks";
@@ -160,6 +304,12 @@ void NDPluginProcess::processCallbacks(NDArray *pArray)
     getIntegerParam(NDPluginProcessResetFilter,         &resetFilter);
     getIntegerParam(NDPluginProcessAutoResetFilter,     &autoResetFilter);
     getIntegerParam(NDPluginProcessFilterCallbacks,     &filterCallbacks);
+    getIntegerParam(NDPluginProcessNumThreads,          &numThreads);
+    /* The worker threads are created the first time more than one thread is asked for */
+    if ((numThreads > 1) && !this->pThreadPool) {
+        this->pThreadPool = new NDPluginProcessThreadPool(this->portName, 0, 0);
+    }
+    pPool = (numThreads > 1) ? this->pThreadPool : NULL;
 
     if (enableOffsetScale) {
         getDoubleParam (NDPluginProcessScale,           &scale);
@@ -323,16 +473,26 @@ void NDPluginProcess::processCallbacks(NDArray *pArray)
         store = NULL;
     }
 
-    kernel.process(load, pArray->pData, store, pOut, nElements,
-                  autoOffsetScale != 0, &minValue, &maxValue,
-                  background, flatFieldMult,
-                  enableOffsetScale != 0, offset, scale,
-                  enableHighClip != 0, highClipThresh, highClipValue,
-                  enableLowClip != 0, lowClipThresh, lowClipValue,
-                  filter, initFilter, resetFilter != 0,
-                  rOffset, rc1, rc2,
-                  oOffset, O1, O2,
-                  fOffset, F1, F2);
+    job.load = load;                    job.pIn = pArray->pData;
+    job.store = store;                  job.pOut = pOut;
+    job.autoOffsetScale = (autoOffsetScale != 0);
+    job.background = background;        job.flatFieldMult = flatFieldMult;
+    job.enableOffsetScale = (enableOffsetScale != 0);
+    job.offset = offset;                job.scale = scale;
+    job.enableHighClip = (enableHighClip != 0);
+    job.highClipThresh = highClipThresh; job.highClipValue = highClipValue;
+    job.enableLowClip = (enableLowClip != 0);
+    job.lowClipThresh = lowClipThresh;  job.lowClipValue = lowClipValue;
+    job.filter = filter;                job.initFilter = initFilter;
+    job.resetFilter = (resetFilter != 0);
+    job.rOffset = rOffset;              job.rc1 = rc1;      job.rc2 = rc2;
+    job.oOffset = oOffset;              job.O1 = O1;        job.O2 = O2;
+    job.fOffset = fOffset;              job.F1 = F1;        job.F2 = F2;
+    if (pPool) {
+        pPool->run(job, nElements, numThreads, &minValue, &maxValue);
+    } else {
+        runJob(job, 0, nElements, &minValue, &maxValue);
+    }
 
     // If auto offset and scale is enabled, update the scale and offset based on the processed data
     if (autoOffsetScale && (NULL != pArrayOut) && (maxValue > minValue)) {
@@ -370,6 +530,12 @@ void NDPluginProcess::processCallbacks(NDArray *pArray)
     callParamCallbacks();
 }
 
+/** Destructor; stops the worker threads. */
+NDPluginProcess::~NDPluginProcess()
+{
+    delete this->pThreadPool;
+}
+
 /** Called when asyn clients call pasynInt32->write().
   * This function performs actions for some parameters.
   * For all parameters it sets the value in the parameter library and calls any registered callbacks..
@@ -400,6 +566,11 @@ asynStatus NDPluginProcess::writeInt32(asynUser *pasynUser, epicsInt32 value)
             this->nBackgroundElements = arrayInfo.nElements;
             setIntegerParam(NDPluginProcessValidBackground, 1);
         }
+    } else if (function == NDPluginProcessNumThreads) {
+        int maxThreads = epicsThreadGetCPUs();
+        if (value < 1) value = 1;
+        if (value > maxThreads) value = maxThreads;
+        setIntegerParam(NDPluginProcessNumThreads, value);
     } else if (function == NDPluginProcessSaveFlatField) {
         setIntegerParam(NDPluginProcessSaveFlatField, 0);
         if (this->pFlatField) this->pFlatField->release();
@@ -519,12 +690,15 @@ NDPluginProcess::NDPluginProcess(const char *portName, int queueSize, int blocki
 
     /* Output data type */
     createParam(NDPluginProcessDataTypeString,          asynParamInt32,     &NDPluginProcessDataType);
+    createParam(NDPluginProcessNumThreadsString,        asynParamInt32,     &NDPluginProcessNumThreads);
 
     this->pBackground = NULL;
     this->pFlatField  = NULL;
     this->pFlatFieldMult = NULL;
     this->flatFieldMultScale = 0.;
     this->pFilter     = NULL;
+    this->pThreadPool = NULL;
+    setIntegerParam(NDPluginProcessNumThreads, 1);
     setIntegerParam(NDPluginProcessValidBackground, 0);
     setIntegerParam(NDPluginProcessValidFlatField, 0);
     setIntegerParam(NDPluginProcessAutoOffsetScale, 0);

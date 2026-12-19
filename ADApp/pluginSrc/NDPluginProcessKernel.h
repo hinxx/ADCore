@@ -148,13 +148,15 @@ static FilterBlockFn getFilterBlockFn(double O1, double O2, double F1, double F2
 }
 
 /**
- * Applies all enabled operations in a single pass over the data
+ * Applies all enabled operations in a single pass over the elements [begin, end) of the data
  * 
  * \param[in] load Function pointer to the appropriate loadBlock function for the input data type.
  * \param[in] pIn Pointer to the input array.
  * \param[in] store Function pointer to the appropriate storeBlock function for the output data type.
  * \param[in] pOut Pointer to the output array.
- * \param[in] nElements Number of elements in the input and output arrays.
+ * \param[in] begin Index of the first element to process.
+ * \param[in] end Index one past the last element to process. Elements are independent of each
+ *            other, so different ranges of one array can be processed by different threads.
  * \param[in] autoOffsetScale Whether to automatically compute offset and scale.
  * \param[in,out] pMinValue Pointer to store the minimum value found (if autoOffsetScale is enabled).
  * \param[in,out] pMaxValue Pointer to store the maximum value found (if autoOffsetScale is enabled).
@@ -182,7 +184,7 @@ static FilterBlockFn getFilterBlockFn(double O1, double O2, double F1, double F2
  * \param[in] F1 Filter coefficient 1.
  * \param[in] F2 Filter coefficient 2.
  */
-ND_PROCESS_KERNEL_ATTR void processKernel(LoadBlockFn load, const void *pIn, StoreBlockFn store, void *pOut, size_t nElements,
+ND_PROCESS_KERNEL_ATTR void processKernel(LoadBlockFn load, const void *pIn, StoreBlockFn store, void *pOut, size_t begin, size_t end,
                    bool autoOffsetScale, double *pMinValue, double *pMaxValue,
                    const double *background, const double *flatFieldMult,
                    bool enableOffsetScale, double offset, double scale,
@@ -200,8 +202,8 @@ ND_PROCESS_KERNEL_ATTR void processKernel(LoadBlockFn load, const void *pIn, Sto
     FilterBlockFn filterFn = getFilterBlockFn(O1, O2, F1, F2);
 
     // Process the input array in blocks of size processBlockSize
-    for (size_t start=0; start<nElements; start+=processBlockSize) {
-        size_t n = nElements - start;
+    for (size_t start=begin; start<end; start+=processBlockSize) {
+        size_t n = end - start;
         if (n > processBlockSize) n = processBlockSize;
         size_t i;
 
@@ -210,7 +212,7 @@ ND_PROCESS_KERNEL_ATTR void processKernel(LoadBlockFn load, const void *pIn, Sto
 
         // Compute min and max values if auto offset/scale is enabled
         if (autoOffsetScale) {
-            if (start == 0) minValue = maxValue = v[0];
+            if (start == begin) minValue = maxValue = v[0];
             for (i=0; i<n; i++) {
                 minValue = (v[i] < minValue) ? v[i] : minValue;
                 maxValue = (v[i] > maxValue) ? v[i] : maxValue;

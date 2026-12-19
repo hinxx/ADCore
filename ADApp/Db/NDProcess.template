@@ -967,3 +967,24 @@ record(seq, "$(P)$(R)CopyToFilterSeq")
     field(DOLA, "1")
     field(LNKA, "$(P)$(R)RC2 PP MS")
 }
+
+###################################################################
+#  Number of threads that share the processing of each array.     #
+#  Limited by the plugin to the number of CPU cores.              #
+###################################################################
+record(longout, "$(P)$(R)NumProcessThreads")
+{
+    field(PINI, "YES")
+    field(DTYP, "asynInt32")
+    field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))PROCESS_NUM_THREADS")
+    field(VAL,  "1")
+    field(LOPR, "1")
+    info(autosaveFields, "VAL")
+}
+
+record(longin, "$(P)$(R)NumProcessThreads_RBV")
+{
+    field(DTYP, "asynInt32")
+    field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))PROCESS_NUM_THREADS")
+    field(SCAN, "I/O Intr")
+}
