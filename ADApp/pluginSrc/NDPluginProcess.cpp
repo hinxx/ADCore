@@ -8,6 +8,8 @@
  */
 
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include <iocsh.h>
 
@@ -27,181 +29,18 @@ const size_t processBlockSize = 256;
 typedef void (*LoadBlockFn)(const void *pIn, size_t offset, double *pOut, size_t n);
 typedef void (*StoreBlockFn)(const double *pIn, void *pOut, size_t offset, size_t n);
 
-/**
- * Loads a block of data from the input array starting at the given offset.
- */
-template <typename epicsType>
-void loadBlock(const void *pIn, size_t offset, double *pOut, size_t n)
-{
-    const epicsType *pData = (const epicsType *)pIn + offset;
-    for (size_t i=0; i<n; i++) pOut[i] = (double)pData[i];
-}
-
-/**
- * Stores a block of data into the output array starting at the given offset.
- */
-template <typename epicsType>
-void storeBlock(const double *pIn, void *pOut, size_t offset, size_t n)
-{
-    epicsType *pData = (epicsType *)pOut + offset;
-    for (size_t i=0; i<n; i++) pData[i] = (epicsType)pIn[i];
-}
-
-/**
- * Returns a function pointer to the appropriate loadBlock function for the given NDDataType_t.
- * Returns NULL if the data type is not supported.
- */
-LoadBlockFn getLoadBlockFn(NDDataType_t dataType) {
-    switch (dataType) {
-        case NDInt8:    return loadBlock<epicsInt8>;
-        case NDUInt8:   return loadBlock<epicsUInt8>;
-        case NDInt16:   return loadBlock<epicsInt16>;
-        case NDUInt16:  return loadBlock<epicsUInt16>;
-        case NDInt32:   return loadBlock<epicsInt32>;
-        case NDUInt32:  return loadBlock<epicsUInt32>;
-        case NDInt64:   return loadBlock<epicsInt64>;
-        case NDUInt64:  return loadBlock<epicsUInt64>;
-        case NDFloat32: return loadBlock<epicsFloat32>;
-        case NDFloat64: return loadBlock<epicsFloat64>;
-        default:        return NULL;
-    }
-}
-
-/**
- * Returns a function pointer to the appropriate storeBlock function for the given NDDataType_t.
- * Returns NULL if the data type is not supported.
- */
-StoreBlockFn getStoreBlockFn(NDDataType_t dataType) {
-    switch (dataType) {
-        case NDInt8:    return storeBlock<epicsInt8>;
-        case NDUInt8:   return storeBlock<epicsUInt8>;
-        case NDInt16:   return storeBlock<epicsInt16>;
-        case NDUInt16:  return storeBlock<epicsUInt16>;
-        case NDInt32:   return storeBlock<epicsInt32>;
-        case NDUInt32:  return storeBlock<epicsUInt32>;
-        case NDInt64:   return storeBlock<epicsInt64>;
-        case NDUInt64:  return storeBlock<epicsUInt64>;
-        case NDFloat32: return storeBlock<epicsFloat32>;
-        case NDFloat64: return storeBlock<epicsFloat64>;
-        default:        return NULL;
-    }
-}
-
-/**
- * Background subtraction, flat field, offset/scale and high/low clipping for one block, in a
- * single loop. Which operations are present is a template argument, so each instantiation is a
- * branch-free loop that the compiler can vectorize, and the block is traversed once rather than
- * once per operation. The arithmetic and its order are the same as doing the operations one
- * after the other.
- */
-template <bool BG, bool FF, bool OS, bool HC, bool LC>
-void preFilterBlock(double *v, const double *b, const double *m, size_t n,
-                    double offset, double scale,
-                    double highClipThresh, double highClipValue,
-                    double lowClipThresh, double lowClipValue)
-{
-    for (size_t i=0; i<n; i++) {
-        double x = v[i];
-        if (BG) x -= b[i];
-        if (FF) x *= m[i];
-        if (OS) x = (x + offset)*scale;
-        if (HC) x = (x > highClipThresh) ? highClipValue : x;
-        if (LC) x = (x < lowClipThresh)  ? lowClipValue  : x;
-        v[i] = x;
-    }
-}
-
 typedef void (*PreFilterBlockFn)(double *v, const double *b, const double *m, size_t n,
                                  double offset, double scale,
                                  double highClipThresh, double highClipValue,
                                  double lowClipThresh, double lowClipValue);
 
-#define PRE_FILTER_2(a,b,c,d) preFilterBlock<a,b,c,d,false>, preFilterBlock<a,b,c,d,true>
-#define PRE_FILTER_4(a,b,c)   PRE_FILTER_2(a,b,c,false), PRE_FILTER_2(a,b,c,true)
-#define PRE_FILTER_8(a,b)     PRE_FILTER_4(a,b,false),   PRE_FILTER_4(a,b,true)
-const PreFilterBlockFn preFilterBlockFns[32] = {
-    PRE_FILTER_8(false,false), PRE_FILTER_8(false,true), PRE_FILTER_8(true,false), PRE_FILTER_8(true,true)
-};
-
-/** Returns the preFilterBlock instantiation for the enabled operations, NULL if there are none. */
-PreFilterBlockFn getPreFilterBlockFn(bool bg, bool ff, bool os, bool hc, bool lc) {
-    int index = (bg ? 16 : 0) + (ff ? 8 : 0) + (os ? 4 : 0) + (hc ? 2 : 0) + (lc ? 1 : 0);
-    return index ? preFilterBlockFns[index] : NULL;
-}
-
-/**
- * Recursive filter for one block. The tests for zero coefficients of the original code are
- * template arguments, so the loop body has no control flow and can be vectorized; a term with a
- * zero coefficient is skipped exactly as before.
- */
-template <bool HAVE_O1, bool HAVE_O2, bool HAVE_F1, bool HAVE_F2>
-void filterBlock(double *v, double *f, size_t n,
-                 double oOffset, double O1, double O2,
-                 double fOffset, double F1, double F2)
-{
-    for (size_t i=0; i<n; i++) {
-        double newData = oOffset;
-        if (HAVE_O1) newData += O1 * f[i];
-        if (HAVE_O2) newData += O2 * v[i];
-        double newFilter = fOffset;
-        if (HAVE_F1) newFilter += F1 * f[i];
-        if (HAVE_F2) newFilter += F2 * v[i];
-        v[i] = newData;
-        f[i] = newFilter;
-    }
-}
-
 typedef void (*FilterBlockFn)(double *v, double *f, size_t n,
                               double oOffset, double O1, double O2,
                               double fOffset, double F1, double F2);
 
-#define FILTER_2(a,b,c) filterBlock<a,b,c,false>, filterBlock<a,b,c,true>
-#define FILTER_4(a,b)   FILTER_2(a,b,false),      FILTER_2(a,b,true)
-const FilterBlockFn filterBlockFns[16] = {
-    FILTER_4(false,false), FILTER_4(false,true), FILTER_4(true,false), FILTER_4(true,true)
-};
-
-/** Returns the filterBlock instantiation for the non-zero coefficients. */
-FilterBlockFn getFilterBlockFn(double O1, double O2, double F1, double F2) {
-    return filterBlockFns[(O1 ? 8 : 0) + (O2 ? 4 : 0) + (F1 ? 2 : 0) + (F2 ? 1 : 0)];
-}
-
-/**
- * Applies all enabled operations in a single pass over the data
- * 
- * \param[in] load Function pointer to the appropriate loadBlock function for the input data type.
- * \param[in] pIn Pointer to the input array.
- * \param[in] store Function pointer to the appropriate storeBlock function for the output data type.
- * \param[in] pOut Pointer to the output array.
- * \param[in] nElements Number of elements in the input and output arrays.
- * \param[in] autoOffsetScale Whether to automatically compute offset and scale.
- * \param[in,out] pMinValue Pointer to store the minimum value found (if autoOffsetScale is enabled).
- * \param[in,out] pMaxValue Pointer to store the maximum value found (if autoOffsetScale is enabled).
- * \param[in] background Pointer to the background array (NULL if not used).
- * \param[in] flatFieldMult Pointer to the flat field multiplier array (NULL if not used).
- * \param[in] enableOffsetScale Whether to apply offset and scale.
- * \param[in] offset Offset value to apply.
- * \param[in] scale Scale value to apply.
- * \param[in] enableHighClip Whether to apply high clipping.
- * \param[in] highClipThresh Threshold for high clipping.
- * \param[in] highClipValue Value to set for high clipping.
- * \param[in] enableLowClip Whether to apply low clipping.
- * \param[in] lowClipThresh Threshold for low clipping.
- * \param[in] lowClipValue Value to set for low clipping.
- * \param[in,out] filter Pointer to the filter array (NULL if not used).
- * \param[in] initFilter Whether to initialize the filter with the processed data.
- * \param[in] resetFilter Whether to reset the filter.
- * \param[in] rOffset Recursive filter offset.
- * \param[in] rc1 Recursive filter coefficient 1.
- * \param[in] rc2 Recursive filter coefficient 2.
- * \param[in] oOffset Output offset.
- * \param[in] O1 Output coefficient 1.
- * \param[in] O2 Output coefficient 2.
- * \param[in] fOffset Filter offset.
- * \param[in] F1 Filter coefficient 1.
- * \param[in] F2 Filter coefficient 2.
- */
-void processKernel(LoadBlockFn load, const void *pIn, StoreBlockFn store, void *pOut, size_t nElements,
+typedef LoadBlockFn  (*GetLoadBlockFn)(NDDataType_t dataType);
+typedef StoreBlockFn (*GetStoreBlockFn)(NDDataType_t dataType);
+typedef void (*ProcessKernelFn)(LoadBlockFn load, const void *pIn, StoreBlockFn store, void *pOut, size_t nElements,
                    bool autoOffsetScale, double *pMinValue, double *pMaxValue,
                    const double *background, const double *flatFieldMult,
                    bool enableOffsetScale, double offset, double scale,
@@ -210,60 +49,53 @@ void processKernel(LoadBlockFn load, const void *pIn, StoreBlockFn store, void *
                    double *filter, bool initFilter, bool resetFilter,
                    double rOffset, double rc1, double rc2,
                    double oOffset, double O1, double O2,
-                   double fOffset, double F1, double F2)
-{
-    double v[processBlockSize];
-    double minValue = 0, maxValue = 1;
-    PreFilterBlockFn preFilter = getPreFilterBlockFn(background != NULL, flatFieldMult != NULL,
-                                                     enableOffsetScale, enableHighClip, enableLowClip);
-    FilterBlockFn filterFn = getFilterBlockFn(O1, O2, F1, F2);
+                   double fOffset, double F1, double F2);
 
-    // Process the input array in blocks of size processBlockSize
-    for (size_t start=0; start<nElements; start+=processBlockSize) {
-        size_t n = nElements - start;
-        if (n > processBlockSize) n = processBlockSize;
-        size_t i;
-
-        // Get the next block of input data
-        load(pIn, start, v, n);
-
-        // Compute min and max values if auto offset/scale is enabled
-        if (autoOffsetScale) {
-            if (start == 0) minValue = maxValue = v[0];
-            for (i=0; i<n; i++) {
-                minValue = (v[i] < minValue) ? v[i] : minValue;
-                maxValue = (v[i] > maxValue) ? v[i] : maxValue;
-            }
-        }
-        // Background, flat field, offset/scale and clipping, in one loop over the block
-        if (preFilter) {
-            preFilter(v, background ? background + start : NULL,
-                      flatFieldMult ? flatFieldMult + start : NULL, n,
-                      offset, scale, highClipThresh, highClipValue, lowClipThresh, lowClipValue);
-        }
-        // Apply filter if provided
-        if (filter) {
-            double *f = filter + start;
-            if (initFilter) {
-                for (i=0; i<n; i++) f[i] = v[i];
-            }
-            if (resetFilter) {
-                for (i=0; i<n; i++) {
-                    double newFilter = rOffset;
-                    if (rc1) newFilter += rc1*f[i];
-                    if (rc2) newFilter += rc2*v[i];
-                    f[i] = newFilter;
-                }
-            }
-            filterFn(v, f, n, oOffset, O1, O2, fOffset, F1, F2);
-        }
-        // Store the processed block if a store function is provided
-        if (store) store(v, pOut, start, n);
-    }
-    // Update the output min and max values
-    *pMinValue = minValue;
-    *pMaxValue = maxValue;
+/* The baseline copy of the processing code, built with the compiler flags of this file */
+namespace kernelBaseline {
+#define ND_PROCESS_KERNEL_ATTR
+#include "NDPluginProcessKernel.h"
+#undef ND_PROCESS_KERNEL_ATTR
 }
+
+/* A second copy built for AVX2, used when the CPU the IOC runs on supports it. Only done for
+ * gcc and clang on x86, and only if AVX2 is not already enabled for the whole file.
+ * AVX2 does not include FMA, so the results are identical to those of the baseline copy. */
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__)) && !defined(__AVX2__)
+#define ND_PROCESS_HAVE_AVX2_KERNEL 1
+namespace kernelAVX2 {
+#define ND_PROCESS_KERNEL_ATTR __attribute__((target("avx2")))
+#include "NDPluginProcessKernel.h"
+#undef ND_PROCESS_KERNEL_ATTR
+}
+#endif
+
+/** The copy of the processing code selected for this CPU */
+struct ProcessKernel {
+    const char      *name;
+    GetLoadBlockFn  getLoadBlockFn;
+    GetStoreBlockFn getStoreBlockFn;
+    ProcessKernelFn process;
+};
+
+/** Selects the processing code for the CPU we are running on.
+  * Setting the environment variable NDPLUGINPROCESS_KERNEL to "baseline" forces the baseline copy. */
+ProcessKernel selectProcessKernel() {
+    ProcessKernel k = {"baseline", kernelBaseline::getLoadBlockFn, kernelBaseline::getStoreBlockFn,
+                       kernelBaseline::processKernel};
+#ifdef ND_PROCESS_HAVE_AVX2_KERNEL
+    __builtin_cpu_init();
+    const char *force = getenv("NDPLUGINPROCESS_KERNEL");
+    if (!(force && (strcmp(force, "baseline") == 0)) && __builtin_cpu_supports("avx2")) {
+        ProcessKernel avx2 = {"AVX2", kernelAVX2::getLoadBlockFn, kernelAVX2::getStoreBlockFn,
+                              kernelAVX2::processKernel};
+        k = avx2;
+    }
+#endif
+    return k;
+}
+
+const ProcessKernel kernel = selectProcessKernel();
 
 } // namespace
 
@@ -425,8 +257,8 @@ void NDPluginProcess::processCallbacks(NDArray *pArray)
 
     // Based on the data type of the input array and requested output, get function pointers
     // that can be used to load/store blocks of pixels.
-    load  = getLoadBlockFn(pArray->dataType);
-    store = getStoreBlockFn((NDDataType_t)dataType);
+    load  = kernel.getLoadBlockFn(pArray->dataType);
+    store = kernel.getStoreBlockFn((NDDataType_t)dataType);
     if (!pArray->codec.empty() || !load || !store) {
         asynPrint(this->pasynUserSelf, ASYN_TRACE_ERROR,
             "%s:%s Processing aborted; unsupported compressed data or data type.\n",
@@ -491,7 +323,7 @@ void NDPluginProcess::processCallbacks(NDArray *pArray)
         store = NULL;
     }
 
-    processKernel(load, pArray->pData, store, pOut, nElements,
+    kernel.process(load, pArray->pData, store, pOut, nElements,
                   autoOffsetScale != 0, &minValue, &maxValue,
                   background, flatFieldMult,
                   enableOffsetScale != 0, offset, scale,
